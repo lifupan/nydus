@@ -11,21 +11,19 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 
 use fuse_backend_rs::api::{server::Server, Vfs};
-use fuse_backend_rs::transport::{FsCacheReqHandler, Reader, VirtioFsWriter};
+use fuse_backend_rs::transport::{Reader, VirtioFsWriter};
 use vhost::vhost_user::{message::*, Backend, Listener};
 use vhost_user_backend::bitmap::BitmapReplace;
 use vhost_user_backend::{
     VhostUserBackend, VhostUserBackendMut, VhostUserDaemon, VringMutex, VringState, VringT,
 };
-use virtio_bindings::bindings::virtio_ring::{
-    VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
-};
+use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::DescriptorChain;
 use virtio_queue::QueueOwnedT;
 use vm_memory::mmap::NewBitmap;
 use vm_memory::{GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap};
 use vmm_sys_util::epoll::EventSet;
-use vmm_sys_util::eventfd::EventFd;
+use vmm_sys_util::event::{new_event_consumer_and_notifier, EventConsumer, EventFlag, EventNotifier};
 
 use nydus::daemon::{
     DaemonState, DaemonStateMachineContext, DaemonStateMachineInput, DaemonStateMachineSubscriber,
@@ -50,11 +48,9 @@ type VhostUserBackendResult<T> = std::io::Result<T>;
 
 struct VhostUserFsBackend {
     event_idx: bool,
-    kill_evt: EventFd,
+    kill_evt: (EventConsumer, EventNotifier),
     mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
     server: Arc<Server<Arc<Vfs>>>,
-    // handle request from slave to master
-    vu_req: Option<Backend>,
 }
 
 impl VhostUserFsBackend {
@@ -89,9 +85,7 @@ impl VhostUserFsBackend {
                 .handle_message(
                     reader,
                     writer,
-                    self.vu_req
-                        .as_mut()
-                        .map(|x| x as &mut dyn FsCacheReqHandler),
+                    None,
                     None,
                 )
                 .map_err(Error::ProcessQueue)?;
@@ -132,10 +126,10 @@ impl VhostUserFsBackendHandler {
     fn new(vfs: Arc<Vfs>) -> std::io::Result<Self> {
         let backend = VhostUserFsBackend {
             event_idx: false,
-            kill_evt: EventFd::new(libc::EFD_NONBLOCK).map_err(Error::Epoll)?,
+            kill_evt: new_event_consumer_and_notifier(EventFlag::NONBLOCK)
+                .map_err(Error::Epoll)?,
             mem: None,
             server: Arc::new(Server::new(vfs)),
-            vu_req: None,
         };
 
         Ok(VhostUserFsBackendHandler {
@@ -179,14 +173,16 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         Ok(())
     }
 
-    fn set_backend_req_fd(&mut self, vu_req: Backend) {
-        self.backend.lock().unwrap().vu_req = Some(vu_req);
-    }
+    fn set_backend_req_fd(&mut self, _vu_req: Backend) {}
 
-    fn exit_event(&self, _thread_index: usize) -> Option<EventFd> {
+    fn exit_event(&self, _thread_index: usize) -> Option<(EventConsumer, EventNotifier)> {
         // FIXME: need to patch vhost-user-backend to return KILL_EVENT
         // so that daemon stop event gets popped up.
-        Some(self.backend.lock().unwrap().kill_evt.try_clone().unwrap())
+        let (ref consumer, ref notifier) = self.backend.lock().unwrap().kill_evt;
+        Some((
+            consumer.try_clone().unwrap(),
+            notifier.try_clone().unwrap(),
+        ))
     }
 
     fn handle_event(
@@ -316,7 +312,7 @@ where
     }
 
     fn start(&self) -> Result<()> {
-        let listener =
+        let mut listener =
             Listener::new(&self.sock, true).map_err(|e| Error::StartService(format!("{}", e)))?;
         let vu_daemon = self.daemon.clone();
         let _ = thread::Builder::new()
@@ -325,7 +321,7 @@ where
                 vu_daemon
                     .lock()
                     .unwrap()
-                    .start(listener)
+                    .start(&mut listener)
                     .unwrap_or_else(|e| error!("{:?}", e));
             })
             .map_err(Error::ThreadSpawn)?;
